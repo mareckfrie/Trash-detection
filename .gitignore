@@ -1,0 +1,34 @@
+# Python bytecode and test/tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local environment files
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Dataset scan caches and generated inference images
+*.cache
+*_detection.jpg
+
+# Ultralytics checkpoints and run metadata (keep validation plots used by README)
+**/weights/
+scripts/runs/**/args.yaml
+scripts/runs/**/results.csv
+scripts/runs/**/events.out.tfevents.*

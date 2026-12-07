@@ -1,0 +1,28 @@
+model:
+  yolov8:
+   device: "cuda"
+##################################################
+# Data related
+##################################################
+
+data:
+  path: "/home/marius/Documents/NTUT/NTUT/AIoT/Trash_detection/archive/standardized_256"
+
+normalisation_factor: 255
+
+
+##################################################
+# Training
+##################################################
+training:
+  batch_size: 16
+  epochs: 300
+  lr0: 0.0005
+  optimizer: AdamW
+  phase: "training"
+
+#################################################
+# Exports
+#################################################
+export_onnx_path: "/home/marius/Documents/NTUT/NTUT/AIoT/Trash_detection/export_onnx"
+checkpoint_path: "/home/marius/Documents/NTUT/NTUT/AIoT/Trash_detection/...."
