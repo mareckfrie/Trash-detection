@@ -85,6 +85,7 @@ def main() -> None:
 
     # Show a window on a Jetson desktop; saving above still works in headless SSH.
     try:
+        cv2.imwrite("output.jpg", annotated)
         cv2.imshow("Trash detection", annotated)
         cv2.waitKey(0)
         cv2.destroyAllWindows()
