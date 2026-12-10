@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 import time
-
+import paho.mqtt.client as mqtt
+import json
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = SCRIPT_DIR / "config.yaml"
 DEFAULT_MODEL = SCRIPT_DIR / "best.onnx"
@@ -369,6 +370,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # config inference
     config = load_config(args.config)
     model_path = resolve_model_path(args.model, config, args.config)
     conf_threshold = float(args.confidence if args.confidence is not None else config.get("confidence", 0.5))
@@ -376,14 +378,21 @@ def main() -> None:
     device_arg = str(args.device if args.device is not None else config.get("device", "auto"))
     norm_factor = float(config.get("normalisation_factor", 255.0))
 
-    #if not args.image.is_file():
-    #    parser.error("Image not found: {}".format(args.image))
+    # config MQTT
+    config_mqtt = config.get("mqtt", {})
+    broker = config_mqtt.get("broker")
+    port = config_mqtt.get("port")
+    topic = config_mqtt.get("topic")
+
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="jetson_nano_infer")
+    mqtt_client.connect(broker, port, keepalive=60)
+    mqtt_client.loop_start()
+
+
     if not model_path.is_file():
         parser.error("ONNX model not found: {}".format(model_path))
 
-    #image = cv2.imread(str(args.image))
-    #if image is None:
-    #    parser.error("Could not read image: {}".format(args.image))
+
 
     try:
         providers = resolve_providers(device_arg)
@@ -394,7 +403,7 @@ def main() -> None:
     if args.video_flux is not None:
         cap = cv2.VideoCapture(args.video_flux)
         if not cap.isOpened():
-            raise RuntimeError(f"Impossible d'ouvrir /dev/video{args.camera}")
+            raise RuntimeError(f"Impossible d'ouvrir /dev/video{args.video_flux}")
         
         try:
             input_info = session.get_inputs()[0]
@@ -411,6 +420,7 @@ def main() -> None:
 
 
 
+            frame_id = 0
             while True:
                 t0 = time.perf_counter()
                 ret,frame = cap.read()
@@ -418,7 +428,7 @@ def main() -> None:
                 if not ret:
                     break
 
-
+                # Inference
                 names = load_class_names(config, session)
                 blob, scale, pad = preprocess(frame, target_hw, norm_factor)
                 raw_output = session.run(None, {input_info.name: blob})[0]
@@ -438,13 +448,29 @@ def main() -> None:
                         class_name = names.get(class_id, str(class_id))
                         print("{} ({:.2%})".format(class_name, confidence))
 
+                # MQTT payload
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                fps = round(1000.0 / latency_ms, 1) if latency_ms > 0 else 0.0
+
+                payload_dict = {
+                    "class":names.get(detections[0][0], str(detections[0][0])) if detections else None,
+                    "confidence": detections[0][1] if detections else None,
+                    "latency_ms": round(latency_ms, 2),
+                    "fps": fps
+                }
+                # MQTT publish
+                mqtt_client.publish(topic, json.dumps(payload_dict), qos=1)
+                
                 annotated = draw_detections(frame, detections, names)
+                cv2.putText(annotated, f"FPS: {fps:.1f}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
                 cv2.imshow("Trash detection", annotated)
                 if cv2.waitKey(1) & 0xFF == ord("q"): 
                     break
         finally:
             cap.release()    
             cv2.destroyAllWindows()
+            mqtt_client.loop_stop() 
+            mqtt_client.disconnect()
 
 
 

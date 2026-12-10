@@ -25,3 +25,8 @@ names:
   - "Straw"
   - "Styrofoam piece"
   - "Unlabeled litter"
+
+mqtt:
+  broker: 172.20.10.10
+  port: 1883
+  topic: "boba/vision/stats"
