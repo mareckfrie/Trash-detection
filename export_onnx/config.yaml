@@ -1,8 +1,8 @@
 # Standalone configuration for Jetson Nano ONNX Runtime inference
 model: "best.onnx"
 imgsz: 256
-confidence: 0.25
-iou_threshold: 0.45
+confidence: 0.5
+iou_threshold: 0.55
 device: "auto"
 normalisation_factor: 255.0
 

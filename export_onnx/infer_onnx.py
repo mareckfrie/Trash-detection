@@ -371,8 +371,8 @@ def main() -> None:
 
     config = load_config(args.config)
     model_path = resolve_model_path(args.model, config, args.config)
-    conf_threshold = float(args.confidence if args.confidence is not None else config.get("confidence", 0.25))
-    iou_threshold = float(args.iou if args.iou is not None else config.get("iou_threshold", 0.45))
+    conf_threshold = float(args.confidence if args.confidence is not None else config.get("confidence", 0.5))
+    iou_threshold = float(args.iou if args.iou is not None else config.get("iou_threshold", 0.55))
     device_arg = str(args.device if args.device is not None else config.get("device", "auto"))
     norm_factor = float(config.get("normalisation_factor", 255.0))
 
