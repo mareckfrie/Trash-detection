@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 import onnxruntime as ort
-
+import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = SCRIPT_DIR / "config.yaml"
@@ -330,7 +330,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run best.onnx on an image and display the detections (Jetson Nano standalone)."
     )
-    parser.add_argument("image", type=Path, help="Path to the input image")
+    parser.add_argument("video_flux", type=int, default=None,help="Index camera (0)" )
+    parser.add_argument(
+        "--image", 
+        type=Path, 
+        default=None, 
+        help="Path to the input image")
+    
     parser.add_argument(
         "--config",
         type=Path,
@@ -370,14 +376,14 @@ def main() -> None:
     device_arg = str(args.device if args.device is not None else config.get("device", "auto"))
     norm_factor = float(config.get("normalisation_factor", 255.0))
 
-    if not args.image.is_file():
-        parser.error("Image not found: {}".format(args.image))
+    #if not args.image.is_file():
+    #    parser.error("Image not found: {}".format(args.image))
     if not model_path.is_file():
         parser.error("ONNX model not found: {}".format(model_path))
 
-    image = cv2.imread(str(args.image))
-    if image is None:
-        parser.error("Could not read image: {}".format(args.image))
+    #image = cv2.imread(str(args.image))
+    #if image is None:
+    #    parser.error("Could not read image: {}".format(args.image))
 
     try:
         providers = resolve_providers(device_arg)
@@ -385,45 +391,61 @@ def main() -> None:
         parser.error(str(exc))
 
     session = ort.InferenceSession(str(model_path), providers=providers)
-    input_info = session.get_inputs()[0]
-    input_shape = input_info.shape
-    if (
-        len(input_shape) == 4
-        and isinstance(input_shape[2], int)
-        and isinstance(input_shape[3], int)
-    ):
-        target_hw = (input_shape[2], input_shape[3])
-    else:
-        imgsz = int(config.get("imgsz", 256))
-        target_hw = (imgsz, imgsz)
+    if args.video_flux is not None:
+        cap = cv2.VideoCapture(args.video_flux)
+        if not cap.isOpened():
+            raise RuntimeError(f"Impossible d'ouvrir /dev/video{args.camera}")
+        
+        try:
+            input_info = session.get_inputs()[0]
+            input_shape = input_info.shape
+            if (
+                len(input_shape) == 4
+                and isinstance(input_shape[2], int)
+                and isinstance(input_shape[3], int)
+            ):
+                target_hw = (input_shape[2], input_shape[3])
+            else:
+                imgsz = int(config.get("imgsz", 256))
+                target_hw = (imgsz, imgsz)
 
-    names = load_class_names(config, session)
-    blob, scale, pad = preprocess(image, target_hw, norm_factor)
-    raw_output = session.run(None, {input_info.name: blob})[0]
-    detections = postprocess(
-        raw_output=raw_output,
-        orig_shape=image.shape[:2],
-        scale=scale,
-        pad=pad,
-        conf_threshold=conf_threshold,
-        iou_threshold=iou_threshold,
-    )
 
-    if not detections:
-        print("Aucun objet détecté.")
-    else:
-        for class_id, confidence, _ in detections:
-            class_name = names.get(class_id, str(class_id))
-            print("{} ({:.2%})".format(class_name, confidence))
 
-    annotated = draw_detections(image, detections, names)
+            while True:
+                t0 = time.perf_counter()
+                ret,frame = cap.read()
+                
+                if not ret:
+                    break
 
-    try:
-        cv2.imshow("Trash detection", annotated)
-        cv2.waitKey(0)
-        cv2.destroyAllWindows()
-    except cv2.error:
-        print("Affichage indisponible dans ce terminal.")
+
+                names = load_class_names(config, session)
+                blob, scale, pad = preprocess(frame, target_hw, norm_factor)
+                raw_output = session.run(None, {input_info.name: blob})[0]
+                detections = postprocess(
+                    raw_output=raw_output,
+                    orig_shape=frame.shape[:2],
+                    scale=scale,
+                    pad=pad,
+                    conf_threshold=conf_threshold,
+                    iou_threshold=iou_threshold,
+                )
+
+                if not detections:
+                    print("Aucun objet détecté.")
+                else:
+                    for class_id, confidence, _ in detections:
+                        class_name = names.get(class_id, str(class_id))
+                        print("{} ({:.2%})".format(class_name, confidence))
+
+                annotated = draw_detections(frame, detections, names)
+                cv2.imshow("Trash detection", annotated)
+                if cv2.waitKey(1) & 0xFF == ord("q"): 
+                    break
+        finally:
+            cap.release()    
+            cv2.destroyAllWindows()
+
 
 
 if __name__ == "__main__":
