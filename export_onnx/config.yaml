@@ -27,6 +27,6 @@ names:
   - "Unlabeled litter"
 
 mqtt:
-  broker: 172.20.10.10
+  broker: 172.20.10.14
   port: 1883
   topic: "boba/vision/stats"

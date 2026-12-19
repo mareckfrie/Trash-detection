@@ -43,7 +43,7 @@ def train_yolo(config: Dict[str, Any], data_config: Dict[str,Any]) -> Dict[str, 
     best_weights = Path(results.save_dir) / "weights" / "best.pt"
     best_model = get_best(best_weights)
     # Export onnx
-    onnx_file = export_onnx(model=best_model, export_onnx_path=onnx_path, imgsz=256)
+    onnx_file = export_onnx(model=best_model, opset_version = 12,export_onnx_path=onnx_path, imgsz=256)
 
 
 

@@ -3,15 +3,28 @@
 
 import argparse
 import ast
+import ctypes
+import ctypes.util
+import json
+import shutil
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-import onnxruntime as ort
-import time
 import paho.mqtt.client as mqtt
-import json
+
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None  # type: ignore
+
+try:
+    import tensorrt as trt
+except ImportError:
+    trt = None  # type: ignore
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = SCRIPT_DIR / "config.yaml"
 DEFAULT_MODEL = SCRIPT_DIR / "best.onnx"
@@ -103,7 +116,7 @@ def load_config(config_path: Path) -> Dict[str, Any]:
         return _fallback_yaml_load(text)
 
 
-def load_class_names(config: Dict[str, Any], session: ort.InferenceSession) -> Dict[int, str]:
+def load_class_names(config: Dict[str, Any], session: Optional[Any] = None) -> Dict[int, str]:
     """Resolve class ID -> label mapping from config.yaml or ONNX metadata."""
     names_cfg = config.get("names")
     if isinstance(names_cfg, list) and names_cfg:
@@ -111,29 +124,200 @@ def load_class_names(config: Dict[str, Any], session: ort.InferenceSession) -> D
     if isinstance(names_cfg, dict) and names_cfg:
         return {int(k): str(v) for k, v in names_cfg.items()}
 
-    meta = session.get_modelmeta().custom_metadata_map
-    raw_names = meta.get("names")
-    if raw_names:
-        parsed = ast.literal_eval(raw_names)
-        if isinstance(parsed, dict):
-            return {int(k): str(v) for k, v in parsed.items()}
-        if isinstance(parsed, list):
-            return {idx: str(name) for idx, name in enumerate(parsed)}
+    if session is not None:
+        meta = session.get_modelmeta().custom_metadata_map
+        raw_names = meta.get("names")
+        if raw_names:
+            parsed = ast.literal_eval(raw_names)
+            if isinstance(parsed, dict):
+                return {int(k): str(v) for k, v in parsed.items()}
+            if isinstance(parsed, list):
+                return {idx: str(name) for idx, name in enumerate(parsed)}
     return {}
 
 
-def resolve_providers(device_arg: str) -> List[str]:
-    """Select ONNX Runtime execution providers compatible with Jetson Nano."""
+def _load_cudart() -> Optional[ctypes.CDLL]:
+    """Load CUDA Runtime shared library for zero-dependency GPU buffer management."""
+    candidates = []  # type: List[str]
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    candidates.extend([
+        "/usr/local/cuda/lib64/libcudart.so",
+        "/usr/local/cuda-10.2/lib64/libcudart.so",
+        "libcudart.so",
+    ])
+    for path in candidates:
+        try:
+            lib = ctypes.CDLL(path)
+            lib.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+            lib.cudaMalloc.restype = ctypes.c_int
+            lib.cudaMemcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            lib.cudaMemcpy.restype = ctypes.c_int
+            lib.cudaFree.argtypes = [ctypes.c_void_p]
+            lib.cudaFree.restype = ctypes.c_int
+            return lib
+        except OSError:
+            continue
+    return None
+
+
+def _find_trtexec() -> Optional[str]:
+    """Locate trtexec binary on Jetson Nano / Linux."""
+    default_bin = Path("/usr/src/tensorrt/bin/trtexec")
+    if default_bin.is_file():
+        return str(default_bin)
+    return shutil.which("trtexec")
+
+
+class NativeTensorRTBackend:
+    """Native TensorRT 8.x FP16 inference backend using ctypes + libcudart (no pycuda)."""
+
+    def __init__(self, model_path: Path) -> None:
+        if trt is None:
+            raise RuntimeError("Module 'tensorrt' introuvable.")
+        self.cudart = _load_cudart()
+        if self.cudart is None:
+            raise RuntimeError("Bibliothèque CUDA 'libcudart.so' introuvable.")
+
+        if model_path.suffix.lower() == ".engine":
+            engine_path = model_path
+        else:
+            engine_path = model_path.with_name("{}_fp16.engine".format(model_path.stem))
+            if not engine_path.is_file():
+                trtexec_bin = _find_trtexec()
+                if trtexec_bin is None:
+                    raise RuntimeError("trtexec introuvable pour compiler l'engine TensorRT.")
+                print(
+                    "Compilation TensorRT FP16 vers {} (1-3 min au 1er lancement)...".format(
+                        engine_path
+                    )
+                )
+                cmd = [
+                    trtexec_bin,
+                    "--onnx={}".format(model_path),
+                    "--saveEngine={}".format(engine_path),
+                    "--fp16",
+                ]
+                subprocess.run(cmd, check=True)
+
+        logger = trt.Logger(trt.Logger.WARNING)
+        runtime = trt.Runtime(logger)
+        self.engine = runtime.deserialize_cuda_engine(engine_path.read_bytes())
+        if self.engine is None:
+            raise RuntimeError("Impossible de charger l'engine TensorRT: {}".format(engine_path))
+        self.context = self.engine.create_execution_context()
+
+        self.bindings = []  # type: List[int]
+        self.device_ptrs = []  # type: List[ctypes.c_void_p]
+        self.input_shape = ()  # type: Tuple[int, ...]
+        self.input_dtype = np.float32
+        self.input_ptr = None  # type: Optional[ctypes.c_void_p]
+        self.output_ptr = None  # type: Optional[ctypes.c_void_p]
+        self.output_host = np.empty(0, dtype=np.float32)
+
+        for idx in range(self.engine.num_bindings):
+            shape = tuple(int(d) for d in self.engine.get_binding_shape(idx))
+            dtype = trt.nptype(self.engine.get_binding_dtype(idx))
+            nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+            d_ptr = ctypes.c_void_p()
+            err = self.cudart.cudaMalloc(ctypes.byref(d_ptr), nbytes)
+            if err != 0:
+                raise RuntimeError("cudaMalloc failed with code {}".format(err))
+            self.device_ptrs.append(d_ptr)
+            self.bindings.append(int(d_ptr.value))
+            if self.engine.binding_is_input(idx):
+                self.input_shape = shape
+                self.input_dtype = dtype
+                self.input_ptr = d_ptr
+            else:
+                self.output_ptr = d_ptr
+                self.output_host = np.empty(shape, dtype=dtype)
+
+        print("Backend actif : TensorRT {} FP16 ({})".format(trt.__version__, engine_path.name))
+
+    def infer(self, blob: np.ndarray) -> np.ndarray:
+        arr = np.ascontiguousarray(blob, dtype=self.input_dtype)
+        err = self.cudart.cudaMemcpy(
+            self.input_ptr, arr.ctypes.data_as(ctypes.c_void_p), arr.nbytes, 1
+        )
+        if err != 0:
+            raise RuntimeError("cudaMemcpy H2D failed with code {}".format(err))
+        if not self.context.execute_v2(bindings=self.bindings):
+            raise RuntimeError("TensorRT execute_v2 failed")
+        err = self.cudart.cudaMemcpy(
+            self.output_host.ctypes.data_as(ctypes.c_void_p),
+            self.output_ptr,
+            self.output_host.nbytes,
+            2,
+        )
+        if err != 0:
+            raise RuntimeError("cudaMemcpy D2H failed with code {}".format(err))
+        return self.output_host
+
+    def close(self) -> None:
+        for d_ptr in self.device_ptrs:
+            if d_ptr.value:
+                self.cudart.cudaFree(d_ptr)
+        self.device_ptrs.clear()
+
+
+class ONNXRuntimeBackend:
+    """ONNX Runtime inference backend (CPU/CUDA/ORT-TRT fallback)."""
+
+    def __init__(self, model_path: Path, providers: List[Any]) -> None:
+        if ort is None:
+            raise RuntimeError("Module 'onnxruntime' introuvable.")
+        self.session = ort.InferenceSession(str(model_path), providers=providers)
+        self.input_info = self.session.get_inputs()[0]
+        self.input_shape = tuple(self.input_info.shape)
+        print("Backend actif : ONNX Runtime", self.session.get_providers())
+
+    def infer(self, blob: np.ndarray) -> np.ndarray:
+        return self.session.run(None, {self.input_info.name: blob})[0]
+
+    def close(self) -> None:
+        pass
+
+
+def resolve_providers(device_arg: str, cache_dir: Optional[Path] = None) -> List[Any]:
+    """Select ONNX Runtime execution providers compatible with Jetson Nano (TensorRT/CUDA/CPU)."""
+    if ort is None:
+        return []
     available = ort.get_available_providers()
-    use_cuda = "CUDAExecutionProvider" in available
-    if device_arg == "0" and not use_cuda:
+    has_trt = "TensorrtExecutionProvider" in available
+    has_cuda = "CUDAExecutionProvider" in available
+
+    if device_arg == "trt" and not has_trt:
+        raise ValueError(
+            "TensorrtExecutionProvider is unavailable. Install the ONNX Runtime GPU/TensorRT "
+            "build matching your JetPack, or use --device 0 / --device cpu."
+        )
+    if device_arg == "0" and not (has_trt or has_cuda):
         raise ValueError(
             "CUDAExecutionProvider is unavailable. Install the ONNX Runtime build "
             "matching your JetPack, or use --device cpu."
         )
-    if device_arg == "0" or (device_arg == "auto" and use_cuda):
-        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    return ["CPUExecutionProvider"]
+
+    if device_arg == "cpu":
+        return ["CPUExecutionProvider"]
+
+    providers = []  # type: List[Any]
+    if device_arg == "trt" or (device_arg == "auto" and has_trt):
+        trt_options = {
+            "trt_fp16_enable": True,
+            "trt_engine_cache_enable": True,
+        }  # type: Dict[str, Any]
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            trt_options["trt_engine_cache_path"] = str(cache_dir)
+        providers.append(("TensorrtExecutionProvider", trt_options))
+
+    if has_cuda and (device_arg in ("0", "auto", "trt")):
+        providers.append("CUDAExecutionProvider")
+
+    providers.append("CPUExecutionProvider")
+    return providers
 
 
 def letterbox(
@@ -364,9 +548,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--device",
-        choices=("auto", "cpu", "0"),
+        choices=("auto", "cpu", "0", "trt"),
         default=None,
-        help="Inference device: auto selects CUDA when ONNX Runtime provides it (default: auto)",
+        help="Inference device: auto prefers TensorRT then CUDA, or force trt/0/cpu (default: auto)",
     )
     args = parser.parse_args()
 
@@ -384,7 +568,10 @@ def main() -> None:
     port = config_mqtt.get("port")
     topic = config_mqtt.get("topic")
 
-    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="jetson_nano_infer")
+    if hasattr(mqtt, "CallbackAPIVersion"):
+        mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="jetson_nano_infer")
+    else:
+        mqtt_client = mqtt.Client(client_id="jetson_nano_infer")
     mqtt_client.connect(broker, port, keepalive=60)
     mqtt_client.loop_start()
 
@@ -394,20 +581,30 @@ def main() -> None:
 
 
 
-    try:
-        providers = resolve_providers(device_arg)
-    except ValueError as exc:
-        parser.error(str(exc))
+    use_native_trt = (
+        trt is not None
+        and _load_cudart() is not None
+        and (device_arg in ("auto", "trt") or model_path.suffix.lower() == ".engine")
+    )
 
-    session = ort.InferenceSession(str(model_path), providers=providers)
+    if use_native_trt:
+        backend = NativeTensorRTBackend(model_path)  # type: Any
+    else:
+        trt_cache_dir = SCRIPT_DIR / "trt_cache"
+        try:
+            providers = resolve_providers(device_arg, cache_dir=trt_cache_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
+        backend = ONNXRuntimeBackend(model_path, providers)
+
     if args.video_flux is not None:
         cap = cv2.VideoCapture(args.video_flux)
         if not cap.isOpened():
+            backend.close()
             raise RuntimeError(f"Impossible d'ouvrir /dev/video{args.video_flux}")
         
         try:
-            input_info = session.get_inputs()[0]
-            input_shape = input_info.shape
+            input_shape = backend.input_shape
             if (
                 len(input_shape) == 4
                 and isinstance(input_shape[2], int)
@@ -418,9 +615,8 @@ def main() -> None:
                 imgsz = int(config.get("imgsz", 256))
                 target_hw = (imgsz, imgsz)
 
-
-
-            frame_id = 0
+            ort_session = getattr(backend, "session", None)
+            names = load_class_names(config, ort_session)
             while True:
                 t0 = time.perf_counter()
                 ret,frame = cap.read()
@@ -429,9 +625,8 @@ def main() -> None:
                     break
 
                 # Inference
-                names = load_class_names(config, session)
                 blob, scale, pad = preprocess(frame, target_hw, norm_factor)
-                raw_output = session.run(None, {input_info.name: blob})[0]
+                raw_output = backend.infer(blob)
                 detections = postprocess(
                     raw_output=raw_output,
                     orig_shape=frame.shape[:2],
@@ -467,9 +662,10 @@ def main() -> None:
                 if cv2.waitKey(1) & 0xFF == ord("q"): 
                     break
         finally:
-            cap.release()    
+            cap.release()
             cv2.destroyAllWindows()
-            mqtt_client.loop_stop() 
+            backend.close()
+            mqtt_client.loop_stop()
             mqtt_client.disconnect()
 
 
