@@ -465,7 +465,7 @@ def main() -> None:
         session = TRTRunner(str(model_path))
     else:
         session = ort.InferenceSession(str(model_path), providers=providers)
-    print("ONNX Runtime providers:", session.get_providers())
+        print("ONNX Runtime providers:", session.get_providers())
 
     cap = cv2.VideoCapture(args.video_flux)
     if not cap.isOpened():
@@ -474,8 +474,11 @@ def main() -> None:
         raise RuntimeError("Impossible d'ouvrir /dev/video{}".format(args.video_flux))
 
     try:
-        input_info = session.get_inputs()[0]
-        input_shape = input_info.shape
+        if use_trt:
+            input_shape = session.inputs[0][2]
+        else:
+            input_info = session.get_inputs()[0]
+            input_shape = input_info.shape
         if (
             len(input_shape) == 4
             and isinstance(input_shape[2], int)
@@ -492,10 +495,17 @@ def main() -> None:
             ret, frame = cap.read()
             if not ret:
                 break
-
             blob, scale, pad = preprocess(frame, target_hw, norm_factor)
             if use_trt:
-                session.run(input)
+                raw_output = session.run(blob)[0]
+                detections = postprocess(
+                    raw_output=raw_output,
+                    orig_shape=frame.shape[:2],
+                    scale=scale,
+                    pad=pad,
+                    conf_threshold=conf_threshold,
+                    iou_threshold=iou_threshold,
+                )
             else:    
                 raw_output = session.run(None, {input_info.name: blob})[0]
                 detections = postprocess(
