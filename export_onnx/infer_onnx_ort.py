@@ -12,6 +12,9 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 import paho.mqtt.client as mqtt
+import tensorrt as trt
+import pycuda.driver as cuda
+import pycuda.autoinit
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -39,7 +42,47 @@ PALETTE = (
     (133, 0, 82),
     (255, 56, 203),
 )
+class TRTRunner:
+    def __init__(self, engine_path):
+        self.logger = trt.Logger(trt.Logger.WARNING)
+        with open(engine_path, "rb") as f, trt.Runtime(self.logger) as runtime:
+            self.engine = runtime.deserialize_cuda_engine(f.read())
+        self.context = self.engine.create_execution_context()
+        self.stream = cuda.Stream()
 
+        self.inputs = []
+        self.outputs = []
+        self.bindings = []
+
+        for binding in self.engine:
+            shape = self.engine.get_binding_shape(binding)
+            dtype = trt.nptype(self.engine.get_binding_dtype(binding))
+            size = int(np.prod(shape))
+            host_mem = cuda.pagelocked_empty(size, dtype)
+            dev_mem = cuda.mem_alloc(host_mem.nbytes)
+            self.bindings.append(int(dev_mem))
+            if self.engine.binding_is_input(binding):
+                self.inputs.append((host_mem, dev_mem, shape, dtype))
+            else:
+                self.outputs.append((host_mem, dev_mem, shape, dtype))
+
+    def run(self, input_tensor):
+        in_host, in_dev, _, in_dtype = self.inputs[0]
+        np.copyto(in_host, input_tensor.astype(in_dtype).ravel())
+
+        cuda.memcpy_htod_async(in_dev, in_host, self.stream)
+        self.context.execute_async_v2(
+            bindings=self.bindings, stream_handle=self.stream.handle
+        )
+
+        results = []
+        for out_host, out_dev, out_shape, _ in self.outputs:
+            cuda.memcpy_dtoh_async(out_host, out_dev, self.stream)
+        self.stream.synchronize()
+
+        for out_host, _, out_shape, _ in self.outputs:
+            results.append(out_host.reshape(out_shape).copy())
+        return results
 
 def _parse_scalar(raw_value: str) -> Any:
     """Convert a simple YAML scalar token into a Python primitive."""
@@ -416,8 +459,12 @@ def main() -> None:
         mqtt_client.loop_stop()
         mqtt_client.disconnect()
         parser.error(str(exc))
-
-    session = ort.InferenceSession(str(model_path), providers=providers)
+    use_trt = str(model_path).endswith(".engine")
+    # Compilation mode
+    if use_trt:
+        session = TRTRunner(str(model_path))
+    else:
+        session = ort.InferenceSession(str(model_path), providers=providers)
     print("ONNX Runtime providers:", session.get_providers())
 
     cap = cv2.VideoCapture(args.video_flux)
@@ -447,15 +494,18 @@ def main() -> None:
                 break
 
             blob, scale, pad = preprocess(frame, target_hw, norm_factor)
-            raw_output = session.run(None, {input_info.name: blob})[0]
-            detections = postprocess(
-                raw_output=raw_output,
-                orig_shape=frame.shape[:2],
-                scale=scale,
-                pad=pad,
-                conf_threshold=conf_threshold,
-                iou_threshold=iou_threshold,
-            )
+            if use_trt:
+                session.run(input)
+            else:    
+                raw_output = session.run(None, {input_info.name: blob})[0]
+                detections = postprocess(
+                    raw_output=raw_output,
+                    orig_shape=frame.shape[:2],
+                    scale=scale,
+                    pad=pad,
+                    conf_threshold=conf_threshold,
+                    iou_threshold=iou_threshold,
+                )
 
             if not detections:
                 print("Aucun objet détecté.")
