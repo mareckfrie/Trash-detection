@@ -2,6 +2,47 @@
 
 Trash Detection is an object detection project for locating and classifying litter in images. It uses a YOLO detector trained on a TACO-derived dataset and includes an exported ONNX model for image inference.
 
+## Run inference on Jetson
+
+The repository includes the file `export_onnx/`. It runs on NVIDIA JETSON NANO with CPU, ONNXRuntime, TensorRT
+Launch inference on the card like this:
+```bash
+# Tensor RT
+python3 infer_onnx_ort.py 0 --model best_fp16.engine
+
+# ONNXRuntime
+python3 infer_onnx_ort.py 0 --model best.onnx --device 0
+
+# CPU
+python3 infer_onnx_ort.py 0 --model best.onnx --device cpu
+
+```
+
+Inference configuration is in [`export_onnx/config.yaml`](export_onnx/config.yaml).
+
+### Jetson Nano Inference Benchmark
+
+| Backend / Device | Model | FPS |
+|---|---|---:|
+| CPU (`--device cpu`) | `best.onnx` | 1.5 |
+| ONNX Runtime CUDA (`--device 0`) | `best.onnx` | 7 |
+| TensorRT FP16 | `best_fp16.engine` | 13 |
+
+## Model Performance & Training Curves
+
+| Checkpoint | Precision | Recall | mAP50 | mAP50-95 |
+|---|---:|---:|---:|---:|
+| Best (Epoch 290) | 0.678 | 0.355 | 0.383 | 0.293 |
+| Final (Epoch 300) | 0.641 | 0.363 | 0.383 | 0.293 |
+
+| Training Metrics | Precision-Recall Curve |
+|---|---|
+| ![Training results](scripts/runs/detect/outputs/yolo/yolov8_vehicle_experiment/results.png) | ![Box PR curve](scripts/runs/detect/outputs/yolo/yolov8_vehicle_experiment/BoxPR_curve.png) |
+
+| F1-Confidence Curve | Confusion Matrix |
+|---|---|
+| ![Box F1 curve](scripts/runs/detect/outputs/yolo/yolov8_vehicle_experiment/BoxF1_curve.png) | ![Confusion matrix](scripts/runs/detect/outputs/yolo/yolov8_vehicle_experiment/confusion_matrix_normalized.png) |
+
 ## Labels
 
 The dataset has 18 classes. The class ID is the position in this list, starting at 0:
@@ -39,32 +80,7 @@ The following are saved validation visualizations from a training run. The label
 
 For example, predictions include classes such as **Bottle cap**, **Cup**, and **Plastic bag - wrapper**. Each prediction is drawn as a bounding box and labeled with its confidence score. The saved example also shows missed and overlapping detections, so review results on your own images before relying on them.
 
-## Run inference
 
-The repository includes `export_onnx/best.onnx`. Install the Python project and its dependencies in an environment that supports Ultralytics, OpenCV, and ONNX Runtime, then run:
-
-```bash
-python scripts/infer_onnx.py path/to/image.jpg
-```
-
-The script prints each detected class and confidence, saves an annotated image next to the input as `image_detection.jpg`, and attempts to display it. Set a confidence threshold or model path with:
-
-```bash
-python scripts/infer_onnx.py path/to/image.jpg --confidence 0.4
-python scripts/infer_onnx.py path/to/image.jpg --model export_onnx/best.onnx --device cpu
-```
-
-Use `--device auto` (the default) to select CUDA when the installed ONNX Runtime exposes the CUDA provider, or `--device cpu` to force CPU inference. CUDA support depends on the ONNX Runtime build installed for your platform.
-
-## Dataset and training
-
-Dataset split paths and class names are defined in [`config/data.yaml`](config/data.yaml). The dataset is based on TACO v3, exported in YOLO format through Roboflow; see [`archive/README.dataset.txt`](archive/README.dataset.txt) for the export notes and license. The training entry point is:
-
-```bash
-python scripts/train.py
-```
-
-Training configuration is in [`config/config.yaml`](config/config.yaml). The YAML files currently contain machine-specific absolute dataset and output paths, so update those paths for your checkout before training.
 
 ## Repository layout
 
